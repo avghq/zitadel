@@ -1,0 +1,111 @@
+name: Fork image
+
+# Builds ZITADEL's API image and Login image for linux/arm64 from this fork and pushes them
+# to GitHub Container Registry under this account. Run by hand: Actions -> Fork image -> Run workflow.
+# Upstream's own release workflow publishes to Google and needs secrets this fork does not have, so this
+# is a small separate workflow. It changes no ZITADEL code.
+#
+# upstream_tag: build this upstream release (for example v4.23.2) instead of the fork's own commit.
+# Leave it empty to build the checked-out ref of this fork. The fork has no release tags of its own.
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: "Upstream release tag to build, for example v4.23.2. Empty = this fork's own ref."
+        required: false
+        default: "v4.23.2"
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  arm64:
+    # GitHub's free Arm runner for public repositories. The Oracle server is Arm.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - name: Check out this fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Switch to the upstream release tag
+        if: ${{ inputs.upstream_tag != '' }}
+        env:
+          TAG: ${{ inputs.upstream_tag }}
+        run: |
+          case "$TAG" in v[0-9]*.[0-9]*.[0-9]*) ;; *) echo "not a release tag: $TAG"; exit 1 ;; esac
+          git fetch --depth=1 https://github.com/zitadel/zitadel.git "refs/tags/$TAG:refs/tags/$TAG"
+          git checkout --force "$TAG"
+
+      - name: Work out the version and image names
+        id: meta
+        env:
+          TAG: ${{ inputs.upstream_tag }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          OWNER_LC=$(echo "$OWNER" | tr '[:upper:]' '[:lower:]')
+          SHORT=$(git rev-parse --short=12 HEAD)
+          VERSION="${TAG:-fork-$SHORT}"
+          {
+            echo "version=$VERSION"
+            echo "tag=${TAG:-sha-$SHORT}"
+            echo "api_image=ghcr.io/$OWNER_LC/zitadel"
+            echo "login_image=ghcr.io/$OWNER_LC/zitadel-login"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: pnpm/action-setup@v4
+        with:
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build the API binary for Arm (includes the console)
+        env:
+          ZITADEL_VERSION: ${{ steps.meta.outputs.version }}
+        run: pnpm nx run --nxBail @zitadel/api:pack-linux-arm64
+
+      - name: Build the Login app
+        run: pnpm nx run --nxBail @zitadel/login:build
+
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push the API image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: apps/api/Dockerfile
+          target: final
+          platforms: linux/arm64
+          push: true
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
+          tags: |
+            ${{ steps.meta.outputs.api_image }}:${{ steps.meta.outputs.tag }}
+
+      - name: Build and push the Login image
+        uses: docker/build-push-action@v6
+        with:
+          context: apps/login
+          platforms: linux/arm64
+          push: true
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
+          tags: |
+            ${{ steps.meta.outputs.login_image }}:${{ steps.meta.outputs.tag }}
